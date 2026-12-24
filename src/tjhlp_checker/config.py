@@ -40,6 +40,7 @@ class GrammarConfig(BaseModel):
     disable_pointer: bool = False
     disable_reference: bool = False
     disable_array: bool = False
+    disable_array_subscript: bool = False
     disable_struct: bool = False
     disable_class: bool = False
     disable_function: bool = False
@@ -50,6 +51,10 @@ class GrammarConfig(BaseModel):
     disable_internal_global_var: bool = False  # static global/in anonymous namespace
     disable_static_local_var: bool = False
 
+    class PointerOffsetDerefConfig(BaseModel):
+        disable: bool = False
+        allow_const_offset: bool = True
+
     class LoopConfig(BaseModel):
         disable: bool = False
         function_whitelist: list[str] = []
@@ -58,6 +63,7 @@ class GrammarConfig(BaseModel):
         disable: bool = False
         whitelist: list[str] = []
 
+    pointer_offset_deref: PointerOffsetDerefConfig = PointerOffsetDerefConfig()
     system_class: SystemClassConfig = SystemClassConfig()
     loop: LoopConfig = LoopConfig()
 
