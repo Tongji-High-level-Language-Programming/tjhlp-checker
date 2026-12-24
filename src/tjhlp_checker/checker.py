@@ -32,6 +32,8 @@ class ViolationKind(Enum):
     INTERNAL_GLOBAL = 14
     EXTERNAL_GLOBAL = 15
     STATIC_LOCAL = 16
+    ARRAY_SUBSCRIPT = 17
+    POINTER_OFFSET_DEREF = 18
 
 
 class RuleViolation:
@@ -238,6 +240,70 @@ def find_all_violations(file: Path, config: Config):
                 if config.grammar.disable_branch:
                     record_violation(ViolationKind.BRANCH, node, context)
 
+    def unwrap_expr(node: CX.Cursor) -> CX.Cursor:
+        """去除括号与隐式转换包装节点"""
+        while node.kind in (CK.PAREN_EXPR, CK.UNEXPOSED_EXPR):
+            children = list(node.get_children())
+            if len(children) != 1:
+                break
+            node = children[0]
+        return node
+
+    def is_pointer_or_array(node_type: CX.Type) -> bool:
+        canonical = node_type.get_canonical()
+        return canonical.kind in (
+            CX.TypeKind.POINTER,
+            CX.TypeKind.CONSTANTARRAY,
+            CX.TypeKind.INCOMPLETEARRAY,
+            CX.TypeKind.VARIABLEARRAY,
+        )
+
+    def is_int_literal(node: CX.Cursor) -> bool:
+        inner = unwrap_expr(node)
+        if inner.kind == CK.INTEGER_LITERAL:
+            return True
+        if inner.kind == CK.UNARY_OPERATOR and inner.unary_operator in (
+            UO.Plus,
+            UO.Minus,
+        ):
+            children = list(inner.get_children())
+            return len(children) == 1 and is_int_literal(children[0])
+        return False
+
+    def extract_pointer_offsets(expr: CX.Cursor) -> list[CX.Cursor] | None:
+        """递归展开指针加减偏移表达式链（如 p + i、str + len - 1、p += i），返回全部偏移项"""
+        inner = unwrap_expr(expr)
+        if inner.kind == CK.BINARY_OPERATOR and inner.binary_operator in (
+            BO.Add,
+            BO.Sub,
+        ):
+            ops = list(inner.get_children())
+            if len(ops) == 2:
+                lhs, rhs = unwrap_expr(ops[0]), unwrap_expr(ops[1])
+                lhs_ptr = is_pointer_or_array(lhs.type)
+                rhs_ptr = is_pointer_or_array(rhs.type)
+                # 指针相减 (p - q) 结果为整型差值，不是指针偏移
+                if lhs_ptr and not rhs_ptr:
+                    ptr_side, offset_side = lhs, rhs
+                elif rhs_ptr and not lhs_ptr and inner.binary_operator == BO.Add:
+                    ptr_side, offset_side = rhs, lhs
+                else:
+                    return None
+                sub_offsets = extract_pointer_offsets(ptr_side)
+                return (
+                    sub_offsets + [offset_side]
+                    if sub_offsets is not None
+                    else [offset_side]
+                )
+        elif (
+            inner.kind == CK.COMPOUND_ASSIGNMENT_OPERATOR
+            and inner.binary_operator in (BO.AddAssign, BO.SubAssign)
+        ):
+            ops = list(inner.get_children())
+            if len(ops) == 2 and is_pointer_or_array(unwrap_expr(ops[0]).type):
+                return [unwrap_expr(ops[1])]
+        return None
+
     def check_unary_operator(node: CX.Cursor, context: CX.Cursor):
         match node.unary_operator:
             case UO.LNot:
@@ -246,6 +312,18 @@ def find_all_violations(file: Path, config: Config):
             case UO.Not:
                 if config.grammar.disable_bit_operation:
                     record_violation(ViolationKind.BIT_OPERATION, node, context)
+            case UO.Deref:
+                if config.grammar.pointer_offset_deref.disable:
+                    children = list(node.get_children())
+                    if len(children) == 1:
+                        offsets = extract_pointer_offsets(children[0])
+                        if offsets is not None and (
+                            not config.grammar.pointer_offset_deref.allow_const_offset
+                            or any(not is_int_literal(off) for off in offsets)
+                        ):
+                            record_violation(
+                                ViolationKind.POINTER_OFFSET_DEREF, node, context
+                            )
 
     def traverse(node: CX.Cursor, context: CX.Cursor):
         match node.kind:
@@ -261,6 +339,8 @@ def find_all_violations(file: Path, config: Config):
             case CK.ARRAY_SUBSCRIPT_EXPR:
                 if config.grammar.disable_array:
                     record_violation(ViolationKind.ARRAY, node, context)
+                elif config.grammar.disable_array_subscript:
+                    record_violation(ViolationKind.ARRAY_SUBSCRIPT, node, context)
             case CK.CONDITIONAL_OPERATOR | CK.IF_STMT | CK.SWITCH_STMT:
                 if config.grammar.disable_branch:
                     record_violation(ViolationKind.BRANCH, node, context)
@@ -275,7 +355,6 @@ def find_all_violations(file: Path, config: Config):
                 ):
                     record_violation(ViolationKind.LOOP, node, context)
             case CK.UNARY_OPERATOR:
-                # TODO: 检查形如 *(p+i) 的非法指针使用
                 check_unary_operator(node, context)
             case CK.STRUCT_DECL:
                 context = node
